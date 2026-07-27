@@ -649,6 +649,34 @@ describe('background tab isolation', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it('does not reuse a placeholder tab while it is still loading', async () => {
+    const { chrome, tabs } = createChromeMock();
+    tabs[0].url = 'about:blank';
+    tabs[0].status = 'loading';
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+    const reusableTabId = await mod.__test__.findReusableOwnedContainerTab(1);
+
+    expect(reusableTabId).toBeUndefined();
+  });
+
+  it('does not restart a navigation that is already loading the target URL', async () => {
+    const { chrome } = createChromeMock();
+    vi.stubGlobal('chrome', chrome);
+
+    const mod = await import('./background');
+
+    expect(mod.__test__.shouldIssueNavigation(
+      'https://bbs.hupu.com/search?q=test',
+      'https://bbs.hupu.com/search?q=test',
+    )).toBe(false);
+    expect(mod.__test__.shouldIssueNavigation(
+      'about:blank',
+      'https://bbs.hupu.com/search?q=test',
+    )).toBe(true);
+  });
+
   it('closes a tab by page identity', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);

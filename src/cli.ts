@@ -32,6 +32,7 @@ import { parseFilter, shapeMatchesFilter } from './browser/shape-filter.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from './browser/html-tree.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from './browser/extract.js';
 import { analyzeSite, type PageSignals } from './browser/analyze.js';
+import { recordPageVideo } from './browser/record.js';
 import { registerAuthCommands } from './commands/auth.js';
 import { daemonRestart, daemonStatus, daemonStop } from './commands/daemon.js';
 import { log } from './logger.js';
@@ -1258,6 +1259,22 @@ Examples:
       } else {
         console.log(await capture({ ...shotOpts, format: 'png' }));
       }
+    }));
+
+  addBrowserTabOption(browser.command('record').argument('[path]', 'Save WebM video to this path', 'browser-recording.webm'))
+    .option('--duration <seconds>', 'Recording duration in seconds (0.2-300)', '5')
+    .option('--fps <n>', 'Frames per second (1-30)', '8')
+    .option('--quality <n>', 'JPEG source frame quality (1-100)', '75')
+    .option('--ffmpeg <path>', 'Path to ffmpeg executable')
+    .description('Record the current browser tab to a WebM video')
+    .action(browserAction(async (page, outputPath, opts) => {
+      const result = await recordPageVideo(page, outputPath, {
+        durationSeconds: Number(opts.duration),
+        fps: Number(opts.fps),
+        quality: Number(opts.quality),
+        ffmpegPath: opts.ffmpeg,
+      });
+      console.log(JSON.stringify({ recorded: true, ...result }, null, 2));
     }));
 
   addBrowserTabOption(browser.command('console'))

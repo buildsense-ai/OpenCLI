@@ -1047,6 +1047,7 @@ async function findReusableOwnedContainerTab(windowId: number, ownedGroupId?: nu
     // means no ownership signal exists, so only non-http placeholders qualify.
     const reusable = tabs.find(tab =>
       tab.id !== undefined &&
+      tab.status === 'complete' &&
       initialTabIsAvailable(tab.id) &&
       isDebuggableUrl(tab.url) &&
       (
@@ -1396,6 +1397,10 @@ function isTargetUrl(currentUrl: string | undefined, targetUrl: string): boolean
   return normalizeUrlForComparison(currentUrl) === normalizeUrlForComparison(targetUrl);
 }
 
+function shouldIssueNavigation(currentUrl: string | undefined, targetUrl: string): boolean {
+  return !isTargetUrl(currentUrl, targetUrl);
+}
+
 function getUrlOrigin(url: string | undefined): string | null {
   if (!url) return null;
   try {
@@ -1724,11 +1729,13 @@ async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
   // state and causes the next Runtime.evaluate to fail with
   // "Inspected target navigated or closed". Resetting here forces a clean
   // re-attach after navigation when capture is not active.
-  if (!executor.hasActiveNetworkCapture(tabId)) {
-    await executor.detach(tabId);
-  }
+  if (shouldIssueNavigation(beforeTab.url, targetUrl)) {
+    if (!executor.hasActiveNetworkCapture(tabId)) {
+      await executor.detach(tabId);
+    }
 
-  await chrome.tabs.update(tabId, { url: targetUrl });
+    await chrome.tabs.update(tabId, { url: targetUrl });
+  }
 
   // Wait until navigation completes. Resolve when status is 'complete' AND either:
   // - the URL matches the target (handles same-URL / canonicalized navigations), OR
@@ -2246,7 +2253,9 @@ async function handleBind(cmd: Command, leaseKey: string): Promise<Result> {
 export const __test__ = {
   handleExec,
   handleNavigate,
+  findReusableOwnedContainerTab,
   isTargetUrl,
+  shouldIssueNavigation,
   handleTabs,
   handleBind,
   resolveTabId,

@@ -6,6 +6,7 @@
  * Usage:
  *   opencli weixin download --url "https://mp.weixin.qq.com/s/xxx" --output ./weixin
  */
+import { createServer } from 'node:http';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { downloadArticle } from '@jackwener/opencli/download/article-download';
 // ============================================================
@@ -213,6 +214,44 @@ export function buildDetectWechatAccessIssueJs() {
         return '';
     }.toString()})`;
 }
+const WECHAT_MOBILE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0.50.2701';
+
+async function loadWechatArticleWithMobileUa(page, url) {
+    const response = await fetch(url, {
+        headers: {
+            'User-Agent': WECHAT_MOBILE_UA,
+            Referer: 'https://mp.weixin.qq.com/',
+        },
+        redirect: 'follow',
+    });
+    if (!response.ok) {
+        throw new Error(`WeChat article request failed: HTTP ${response.status}`);
+    }
+    const html = await response.text();
+    const server = createServer((_req, res) => {
+        res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+        });
+        res.end(html);
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+            throw new Error('Unable to allocate local article parser port');
+        }
+        await page.goto(`http://127.0.0.1:${address.port}/article.html`);
+        await page.wait(1);
+    }
+    finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
 // ============================================================
 // CLI Registration
 // ============================================================
@@ -235,9 +274,9 @@ cli({
         if (!url.startsWith('https://mp.weixin.qq.com/')) {
             return [{ title: 'Error', author: '-', publish_time: '-', status: 'invalid URL', size: '-', saved: '-' }];
         }
-        // Navigate and wait for content to load
-        await page.goto(url);
-        await page.wait(5);
+        // Fetch with a mobile WeChat UA to avoid the desktop-browser verification page,
+        // then serve the HTML briefly on loopback so the existing browser parser can process it.
+        await loadWechatArticleWithMobileUa(page, url);
         // Extract article data in browser context
         const data = await page.evaluate(`
       (() => {
