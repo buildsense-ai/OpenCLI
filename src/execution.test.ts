@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +13,10 @@ import * as daemonClient from './browser/daemon-client.js';
 import { BrowserCommandError } from './browser/daemon-client.js';
 
 describe('executeCommand — non-browser timeout', () => {
+  beforeEach(() => {
+    vi.spyOn(daemonClient, 'acquireBrowserRun').mockResolvedValue(undefined);
+    vi.spyOn(daemonClient, 'releaseBrowserRun').mockResolvedValue(undefined);
+  });
   it('applies the user --timeout arg as the ceiling for non-browser commands', async () => {
     const runWithTimeoutSpy = vi.spyOn(runtime, 'runWithTimeout');
     const cmd = cli({
@@ -107,6 +111,23 @@ describe('executeCommand — non-browser timeout', () => {
     await expect(executeCommand(cmd, { timeout: -1 })).rejects.toBeInstanceOf(ArgumentError);
     await expect(executeCommand(cmd, { timeout: 1.5 })).rejects.toBeInstanceOf(ArgumentError);
     expect(runWithTimeoutSpy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it('acquires and releases one daemon browser-run slot per browser invocation', async () => {
+    const mockPage = { closeWindow: vi.fn().mockResolvedValue(undefined) } as any;
+    vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn(mockPage));
+    const cmd = cli({
+      site: 'test-execution', name: 'browser-run-slot', access: 'read',
+      description: 'test daemon browser run lifecycle', browser: true, strategy: Strategy.PUBLIC,
+      func: async () => [{ ok: true }],
+    });
+
+    await executeCommand(cmd, {});
+
+    expect(daemonClient.acquireBrowserRun).toHaveBeenCalledWith(expect.objectContaining({ command: 'test-execution/browser-run-slot' }));
+    expect(daemonClient.releaseBrowserRun).toHaveBeenCalledTimes(1);
     vi.restoreAllMocks();
   });
 
@@ -741,6 +762,11 @@ describe('executeCommand — non-browser timeout', () => {
 });
 
 describe('executeCommand — persistent write lease release', () => {
+  beforeEach(() => {
+    vi.spyOn(daemonClient, 'acquireBrowserRun').mockResolvedValue(undefined);
+    vi.spyOn(daemonClient, 'releaseBrowserRun').mockResolvedValue(undefined);
+  });
+
   function persistentWriteCmd(func: () => Promise<unknown>): CliCommand {
     return cli({
       site: 'test-execution',
@@ -795,6 +821,30 @@ describe('executeCommand — persistent write lease release', () => {
     expect(releaseSpy).not.toHaveBeenCalled();
     expect(runCtxSpy).toHaveBeenLastCalledWith(null);
     vi.restoreAllMocks();
+  });
+
+  it('releases the browser-run slot when a timed-out ephemeral adapter settles', async () => {
+    vi.useFakeTimers();
+    let finishAdapter!: () => void;
+    const adapterGate = new Promise<void>((resolve) => { finishAdapter = resolve; });
+    vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn({} as any));
+    vi.spyOn(runtime, 'runWithTimeout').mockImplementation(async (promise, opts) => runtime.withTimeoutMs(
+      promise as Promise<unknown>, 1,
+      () => new TimeoutError(opts.label ?? 'op', opts.timeout, opts.hint),
+    ) as never);
+    const cmd = cli({
+      site: 'test-execution', name: 'ephemeral-timeout-slot', access: 'read',
+      description: 'test timed-out ephemeral slot cleanup', browser: true, strategy: Strategy.PUBLIC,
+      func: async () => { await adapterGate; return []; },
+    });
+    const pending = executeCommand(cmd, {}).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(2);
+    await expect(pending).resolves.toMatchObject({ code: 'TIMEOUT' });
+    expect(daemonClient.releaseBrowserRun).not.toHaveBeenCalled();
+    finishAdapter();
+    await vi.waitFor(() => expect(daemonClient.releaseBrowserRun).toHaveBeenCalledTimes(1));
+    vi.useRealTimers();
   });
 
   it('keeps the run identity bound through a CLI-layer timeout and cleans up when the adapter settles', async () => {

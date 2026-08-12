@@ -30,6 +30,11 @@ export interface DaemonStatus {
   profiles?: BrowserProfileStatus[];
   pending: number;
   commandResultUnknown?: number;
+  browserRuns?: {
+    active: number;
+    max: number;
+    holders: Array<{ runId: string; contextId: string; command: string; startedAt: number; lastSeenAt: number }>;
+  };
   memoryMB: number;
   port: number;
 }

@@ -30,7 +30,7 @@ import { adapterLoadError, ArgumentError, CommandExecutionError, SessionBusyErro
 import { shouldUseBrowserSession } from './capabilityRouting.js';
 import { getBrowserFactory, browserSession, runWithTimeout, DEFAULT_BROWSER_COMMAND_TIMEOUT, type BrowserWindowMode } from './runtime.js';
 import { profileRouteParams, resolveProfileSelection } from './browser/profile.js';
-import { clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
+import { acquireBrowserRun, clearDaemonRunContext, generateRunId, isUnknownOutcomeError, releaseBrowserRun, releaseSiteSessionLease, setDaemonCommandTimeoutSeconds, setDaemonRunContext } from './browser/daemon-client.js';
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { isElectronApp } from './electron-apps.js';
@@ -265,15 +265,26 @@ export async function executeCommand(
       const session = resolveAdapterBrowserSession(cmd, siteSession);
       const keepTab = resolveKeepTab(siteSession, opts.keepTab);
       const windowMode = resolveBrowserWindowMode(cmd.defaultWindowMode ?? 'background', opts.windowMode);
+      const browserRun = { runId: generateRunId(), command: fullName(cmd) };
       // Persistent-session write commands take a logical lease on the site
       // session so a concurrent retry fails fast instead of driving the same
       // Chrome tab. The runId flows to the daemon on every command (acquire +
       // heartbeat); we release it explicitly when the command settles. Read and
       // ephemeral commands are never leased.
       const leaseRun = siteSession === 'persistent' && cmd.access === 'write'
-        ? { runId: generateRunId(), session }
+        ? { runId: browserRun.runId, session }
         : null;
-      if (leaseRun) setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
+      // Every browser invocation carries this id: the daemon uses it to renew
+      // the global browser-run slot; persistent writes also use it as the
+      // site-session lease identity.
+      setDaemonRunContext({ runId: browserRun.runId, command: browserRun.command, access: cmd.access });
+      let browserRunAcquired = false;
+      let browserRunReleased = false;
+      const releaseBrowserRunOnce = async (): Promise<void> => {
+        if (!browserRunAcquired || browserRunReleased) return;
+        browserRunReleased = true;
+        await releaseBrowserRun(browserRun.runId);
+      };
       let browserRunError: unknown;
       // `as` casts defeat literal narrowing: both are assigned only inside the
       // browserSession callback, which TS's flow analysis does not see from the
@@ -282,6 +293,8 @@ export async function executeCommand(
       let adapterRun = null as Promise<unknown> | null;
       try {
       result = await browserSession(BrowserFactory, async (page) => {
+        await acquireBrowserRun({ ...browserRun, ...profileRouting });
+        browserRunAcquired = true;
         const observation = traceMode === 'off'
           ? null
           : new ObservationSession({
@@ -434,26 +447,24 @@ export async function executeCommand(
         //   result-evicted, anywhere in the cause chain) means the browser-side
         //   command may STILL be running against the persistent tab; there is
         //   nothing to await client-side, so the TTL is the quiet period.
-        if (leaseRun) {
-          if (adapterStillRunning && adapterRun) {
-            const runId = leaseRun.runId;
-            const session = leaseRun.session;
-            const settle = (err?: unknown) => {
-              clearDaemonRunContext(runId);
-              // Same rule as the immediate path below: an unknown-outcome
-              // ending means the browser side may still be busy — skip the
-              // explicit release and leave the lease to TTL reclamation.
-              if (!isUnknownOutcomeError(err)) {
-                void releaseSiteSessionLease({ runId, session, surface: 'adapter' });
-              }
-            };
-            adapterRun.then(() => settle(), (err) => settle(err));
-          } else {
-            setDaemonRunContext(null);
-            if (!isUnknownOutcomeError(browserRunError)) {
-              await releaseSiteSessionLease({ runId: leaseRun.runId, session: leaseRun.session, surface: 'adapter' });
+        if (adapterStillRunning && adapterRun) {
+          const settle = (err?: unknown) => {
+            clearDaemonRunContext(browserRun.runId);
+            if (leaseRun && !isUnknownOutcomeError(err)) {
+              void releaseSiteSessionLease({ runId: leaseRun.runId, session: leaseRun.session, surface: 'adapter' });
             }
+            // Keep the browser-run slot until the timed-out adapter actually
+            // settles; otherwise a new run can overlap stale page work.
+            void releaseBrowserRunOnce();
+          };
+          adapterRun.then(() => settle(), (err) => settle(err));
+        } else {
+          clearDaemonRunContext(browserRun.runId);
+          setDaemonRunContext(null);
+          if (leaseRun && !isUnknownOutcomeError(browserRunError)) {
+            await releaseSiteSessionLease({ runId: leaseRun.runId, session: leaseRun.session, surface: 'adapter' });
           }
+          if (!isUnknownOutcomeError(browserRunError)) await releaseBrowserRunOnce();
         }
       }
     } else {
