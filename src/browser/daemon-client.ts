@@ -69,6 +69,46 @@ export function clearDaemonRunContext(runId: string): void {
  * A direct one-shot POST (no bridge ensure / retry): if it never lands, the
  * daemon's TTL reclaims the lease anyway, so this must never block the caller.
  */
+export async function releaseBrowserRun(runId: string): Promise<void> {
+  try {
+    await requestDaemon('/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: generateId(), action: 'browser-run-release', runId }),
+      timeout: 2000,
+    });
+  } catch {
+    // Best-effort: daemon shutdown releases all in-memory slots.
+  }
+}
+
+export async function acquireBrowserRun(params: {
+  runId: string;
+  command: string;
+  contextId?: string;
+  preferredContextId?: string;
+}): Promise<void> {
+  if (process.env.OPENCLI_BYPASS_BROWSER_CONCURRENCY === '1') {
+    process.stderr.write('Warning: bypassing OpenCLI browser concurrency limit; Chrome memory usage may increase substantially.\n');
+  }
+  const result = await requestDaemon('/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: generateId(),
+      action: 'browser-run-acquire',
+      runId: params.runId,
+      command: params.command,
+      ...(params.contextId && { contextId: params.contextId }),
+      ...(params.preferredContextId && { preferredContextId: params.preferredContextId }),
+      bypassBrowserConcurrency: process.env.OPENCLI_BYPASS_BROWSER_CONCURRENCY === '1',
+    }),
+    timeout: 3000,
+  });
+  const body = await result.json() as DaemonResult;
+  if (!body.ok) throw new BrowserCommandError(body.error ?? 'Browser concurrency acquisition failed', body.errorCode, body.errorHint);
+}
+
 export async function releaseSiteSessionLease(params: {
   runId: string;
   session: string;
@@ -201,7 +241,7 @@ function isPreConnectFetchError(err: unknown): boolean {
 
 export interface DaemonCommand {
   id: string;
-  action: 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release';
+  action: 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'browser-run-acquire' | 'browser-run-release';
   /** Target page identity (targetId). Cross-layer contract with the extension. */
   page?: string;
   code?: string;
@@ -271,6 +311,8 @@ export interface DaemonCommand {
   command?: string;
   /** Command access level; only 'write' commands take/hold a session lease. */
   access?: 'read' | 'write';
+  /** Explicit one-run override; daemon logs a warning whenever it is used. */
+  bypassBrowserConcurrency?: boolean;
 }
 
 export interface DaemonResult {

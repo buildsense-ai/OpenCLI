@@ -42,6 +42,12 @@ import {
   getSessionLeaseKey,
   isSessionLeaseCommand,
 } from './session-lease.js';
+import {
+  BrowserRunLimiter,
+  buildBrowserConcurrencyFailure,
+  isBrowserConcurrencyBypassed,
+  resolveBrowserRunLimit,
+} from './browser-run-limit.js';
 
 const PORT = DEFAULT_DAEMON_PORT;
 if (!isIgnorableDaemonPortEnv(process.env.OPENCLI_DAEMON_PORT)) {
@@ -91,6 +97,7 @@ const pending = new Map<string, PendingEntry>();
 // Chrome tab as a still-running command. Stale leases self-expire (see
 // session-lease.ts).
 const sessionLeases = new SessionLeaseRegistry();
+const browserRunLimiter = new BrowserRunLimiter(resolveBrowserRunLimit());
 
 /** A TTL-stale lease holder with a command still in flight is alive, not dead. */
 function runHasPendingWork(runId: string): boolean {
@@ -318,6 +325,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       pending: pending.size,
       sessionLeases: sessionLeases.list(Date.now(), runHasPendingWork),
       commandResultUnknown: commandResultUnknownCount,
+      browserRuns: { active: browserRunLimiter.active, max: browserRunLimiter.max, holders: browserRunLimiter.list() },
       memoryMB: Math.round(mem.rss / 1024 / 1024 * 10) / 10,
       port: PORT,
     });
@@ -364,6 +372,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
 
+      if (body.action === 'browser-run-release') {
+        if (typeof body.runId === 'string') browserRunLimiter.release(body.runId);
+        jsonResponse(res, 200, { id: body.id, ok: true });
+        return;
+      }
+
       const route = resolveExtensionConnection(
         typeof body.contextId === 'string' ? body.contextId : undefined,
         typeof body.preferredContextId === 'string' ? body.preferredContextId : undefined,
@@ -378,6 +392,30 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         });
         return;
       }
+
+      if (body.action === 'browser-run-acquire') {
+        const runId = typeof body.runId === 'string' ? body.runId : '';
+        const command = typeof body.command === 'string' && body.command ? body.command : 'browser command';
+        if (!runId) {
+          jsonResponse(res, 400, { id: body.id, ok: false, error: 'Missing browser run id' });
+          return;
+        }
+        const bypass = body.bypassBrowserConcurrency === true || isBrowserConcurrencyBypassed();
+        if (bypass) {
+          log.warn(`[daemon] Browser concurrency bypassed for ${command} (runId=${runId}); Chrome memory usage may increase substantially.`);
+        } else {
+          const outcome = browserRunLimiter.acquire({ runId, contextId: route.connection.contextId, command, startedAt: Date.now(), lastSeenAt: Date.now() });
+          if (!outcome.granted) {
+            const failure = buildBrowserConcurrencyFailure(outcome.active, outcome.limit);
+            jsonResponse(res, failure.status, { id: body.id, ok: false, errorCode: failure.errorCode, error: failure.message, errorHint: failure.errorHint });
+            return;
+          }
+        }
+        jsonResponse(res, 200, { id: body.id, ok: true, data: { active: browserRunLimiter.active, max: browserRunLimiter.max, bypassed: bypass } });
+        return;
+      }
+
+      if (typeof body.runId === 'string') browserRunLimiter.heartbeat(body.runId);
 
       // ─── Session write lease: arbitration ────────────────────────────
       // Runs AFTER profile routing (the resolved contextId is part of the

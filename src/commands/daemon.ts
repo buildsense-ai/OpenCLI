@@ -52,6 +52,9 @@ export async function daemonStatus(): Promise<void> {
     }).join(', ')}`);
   }
   console.log(`Memory: ${status.memoryMB} MB`);
+  if (status.browserRuns) {
+    console.log(`Browser runs: ${status.browserRuns.active}/${status.browserRuns.max}`);
+  }
   console.log(`Port: ${status.port}`);
 }
 
