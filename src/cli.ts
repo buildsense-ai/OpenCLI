@@ -33,6 +33,7 @@ import { buildHtmlTreeJs, type HtmlTreeResult } from './browser/html-tree.js';
 import { buildExtractHtmlJs, runExtractFromHtml } from './browser/extract.js';
 import { analyzeSite, type PageSignals } from './browser/analyze.js';
 import { recordPageVideo } from './browser/record.js';
+import { startBrowserStream } from './browser/stream.js';
 import { registerAuthCommands } from './commands/auth.js';
 import { daemonRestart, daemonStatus, daemonStop } from './commands/daemon.js';
 import { log } from './logger.js';
@@ -1275,6 +1276,31 @@ Examples:
         ffmpegPath: opts.ffmpeg,
       });
       console.log(JSON.stringify({ recorded: true, ...result }, null, 2));
+    }));
+
+  addBrowserTabOption(browser.command('stream'))
+    .option('--host <host>', 'Listen host (defaults to localhost only)', '127.0.0.1')
+    .option('--port <n>', 'Listen port; 0 chooses a free port', '0')
+    .option('--fps <n>', 'Target frames per second (1-30)', '10')
+    .option('--quality <n>', 'JPEG frame quality (1-100)', '58')
+    .description('Stream the current bound browser tab with mouse, keyboard, and virtual controls')
+    .action(browserAction(async (page, opts) => {
+      const stream = await startBrowserStream(page, {
+        host: String(opts.host),
+        port: Number(opts.port),
+        fps: Number(opts.fps),
+        quality: Number(opts.quality),
+      });
+      console.log(JSON.stringify({ streaming: true, url: stream.url, fps: Number(opts.fps), localhostOnly: stream.host === '127.0.0.1' || stream.host === 'localhost' }, null, 2));
+      let stopping = false;
+      const stop = async () => {
+        if (stopping) return;
+        stopping = true;
+        await stream.close();
+      };
+      process.once('SIGINT', () => { void stop(); });
+      process.once('SIGTERM', () => { void stop(); });
+      await stream.waitUntilClosed();
     }));
 
   addBrowserTabOption(browser.command('console'))
